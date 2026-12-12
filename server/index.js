@@ -1,0 +1,41 @@
+import express from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import cookieParser from 'cookie-parser';
+import bcrypt from 'bcryptjs';
+import { Server as SocketServer } from 'socket.io';
+import { buildSchema, graphql } from 'graphql';
+import { db, seed } from './db.js';
+import { demoPassword, ensureDemoUser, hashPassword, issueToken, passwordIsStrong, publicUser, requireAdmin, requireAuth, verifyPassword } from './auth.js';
+
+seed(); ensureDemoUser();
+const app=express(); const server=http.createServer(app); const io=new SocketServer(server,{cors:{origin:true,credentials:true}});
+const __dirname=path.dirname(fileURLToPath(import.meta.url));
+app.use(express.json({limit:'1mb'})); app.use(cookieParser());
+app.use((req,res,next)=>{req.id=crypto.randomUUID(); res.setHeader('X-Request-ID',req.id); next();});
+
+const safeProduct=(p)=>({...p,createdAt:p.created_at,createdBy:p.created_by});
+function validateProduct(input){const name=String(input?.name||'').trim();const category=String(input?.category||'').trim();const price=Number(input?.price);const stock=Number(input?.stock??0);const status=['active','draft','archived'].includes(input?.status)?input.status:'active'; if(name.length<2||category.length<2||!Number.isFinite(price)||price<0||!Number.isInteger(stock)||stock<0)return {error:'Enter a valid name, category, non-negative price and integer stock'}; return {value:{name,category,price,stock,status}};}
+function emitActivity(type,message,meta={}){io.emit('activity',{id:crypto.randomUUID(),type,message,meta,at:new Date().toISOString()});}
+
+app.get('/api/health',(req,res)=>res.json({ok:true,service:'codveda-pro',time:new Date().toISOString(),requestId:req.id}));
+app.post('/api/auth/signup',async(req,res)=>{const {name,email,password}=req.body||{}; if(!name||!email||!password||!passwordIsStrong(password))return res.status(400).json({error:'VALIDATION_ERROR',message:'Name, email and an 8+ character password are required'}); const normalized=email.toLowerCase().trim(); if(db.prepare('SELECT id FROM users WHERE email=?').get(normalized))return res.status(409).json({error:'EMAIL_EXISTS',message:'An account with this email already exists'}); const result=db.prepare('INSERT INTO users (name,email,password_hash,role) VALUES (?,?,?,?)').run(name.trim(),normalized,await hashPassword(password),'user'); const user=db.prepare('SELECT * FROM users WHERE id=?').get(result.lastInsertRowid); const token=issueToken(user); res.cookie('codveda_token',token,{httpOnly:true,secure:process.env.COOKIE_SECURE==='true',sameSite:process.env.COOKIE_SAMESITE||'lax',maxAge:8*60*60*1000}); emitActivity('account',`${user.name} joined the workspace`); res.status(201).json({user:publicUser(user),token});});
+app.post('/api/auth/login',async(req,res)=>{const {email,password}=req.body||{}; const user=db.prepare('SELECT * FROM users WHERE email=?').get(String(email||'').toLowerCase().trim()); if(!user||!(await verifyPassword(password||'',user.password_hash)))return res.status(401).json({error:'INVALID_CREDENTIALS',message:'Email or password is incorrect'}); const token=issueToken(user); res.cookie('codveda_token',token,{httpOnly:true,secure:process.env.COOKIE_SECURE==='true',sameSite:process.env.COOKIE_SAMESITE||'lax',maxAge:8*60*60*1000}); res.json({user:publicUser(user),token});});
+app.post('/api/auth/logout',(req,res)=>{res.clearCookie('codveda_token');res.status(204).send();});
+app.get('/api/auth/me',requireAuth,(req,res)=>{const user=db.prepare('SELECT * FROM users WHERE id=?').get(req.user.sub); user?res.json({user:publicUser(user)}):res.status(401).json({error:'AUTH_REQUIRED'});});
+
+app.get('/api/products',requireAuth,(req,res)=>{const q=String(req.query.q||'').trim();const category=String(req.query.category||'').trim();const status=String(req.query.status||'').trim();let sql='SELECT * FROM products WHERE 1=1';const params=[];if(q){sql+=' AND (name LIKE ? OR category LIKE ?)';params.push(`%${q}%`,`%${q}%`)}if(category){sql+=' AND category=?';params.push(category)}if(status){sql+=' AND status=?';params.push(status)}sql+=' ORDER BY created_at DESC';res.json({items:db.prepare(sql).all(...params).map(safeProduct),total:db.prepare('SELECT COUNT(*) AS count FROM products').get().count});});
+app.post('/api/products',requireAuth,requireAdmin,(req,res)=>{const parsed=validateProduct(req.body);if(parsed.error)return res.status(400).json({error:'VALIDATION_ERROR',message:parsed.error});const {name,category,price,stock,status}=parsed.value;const result=db.prepare('INSERT INTO products (name,category,price,stock,status,created_by) VALUES (?,?,?,?,?,?)').run(name,category,price,stock,status,req.user.sub);const product=safeProduct(db.prepare('SELECT * FROM products WHERE id=?').get(result.lastInsertRowid));emitActivity('product',`${product.name} was added to the catalog`,{productId:product.id});res.status(201).json({product});});
+app.patch('/api/products/:id',requireAuth,requireAdmin,(req,res)=>{const parsed=validateProduct(req.body);if(parsed.error)return res.status(400).json({error:'VALIDATION_ERROR',message:parsed.error});const result=db.prepare('UPDATE products SET name=?,category=?,price=?,stock=?,status=? WHERE id=?').run(parsed.value.name,parsed.value.category,parsed.value.price,parsed.value.stock,parsed.value.status,Number(req.params.id));if(!result.changes)return res.status(404).json({error:'NOT_FOUND',message:'Product not found'});const product=safeProduct(db.prepare('SELECT * FROM products WHERE id=?').get(Number(req.params.id)));emitActivity('product',`${product.name} was updated`,{productId:product.id});res.json({product});});
+app.delete('/api/products/:id',requireAuth,requireAdmin,(req,res)=>{const old=db.prepare('SELECT * FROM products WHERE id=?').get(Number(req.params.id));if(!old)return res.status(404).json({error:'NOT_FOUND',message:'Product not found'});db.prepare('DELETE FROM products WHERE id=?').run(Number(req.params.id));emitActivity('product',`${old.name} was removed from the catalog`,{productId:old.id});res.status(204).send();});
+app.get('/api/stats',requireAuth,(req,res)=>{const stats=db.prepare("SELECT COUNT(*) as products, COALESCE(SUM(price*stock),0) as inventoryValue, SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) as activeProducts, COALESCE(SUM(stock),0) as unitsInStock FROM products").get();const categories=db.prepare('SELECT category,COUNT(*) as count FROM products GROUP BY category ORDER BY count DESC').all();res.json({stats,categories});});
+
+const schema=buildSchema(`type Product { id: ID!, name: String!, category: String!, price: Float!, stock: Int!, status: String! } type Query { products: [Product!]!, product(id: ID!): Product } type Mutation { addProduct(name:String!,category:String!,price:Float!,stock:Int!,status:String): Product! }`);
+const root={products:()=>db.prepare('SELECT * FROM products ORDER BY created_at DESC').all().map(safeProduct),product:({id})=>{const p=db.prepare('SELECT * FROM products WHERE id=?').get(Number(id));return p?safeProduct(p):null},addProduct:({name,category,price,stock,status='active'})=>{const parsed=validateProduct({name,category,price,stock,status});if(parsed.error)throw new Error(parsed.error);const result=db.prepare('INSERT INTO products (name,category,price,stock,status) VALUES (?,?,?,?,?)').run(name,category,price,stock,status);return safeProduct(db.prepare('SELECT * FROM products WHERE id=?').get(result.lastInsertRowid));}};
+app.post('/graphql',async(req,res)=>{const result=await graphql({schema,source:req.body?.query||'',rootValue:root,variableValues:req.body?.variables,operationName:req.body?.operationName});res.status(result.errors?400:200).json(result);});
+
+app.use(express.static(path.join(__dirname,'../client/dist')));app.get('*',(req,res)=>res.sendFile(path.join(__dirname,'../client/dist/index.html')));
+app.use((err,req,res,next)=>{console.error(err);res.status(500).json({error:'INTERNAL_ERROR',message:'Something went wrong',requestId:req.id});});
+io.on('connection',socket=>{socket.emit('activity',{id:crypto.randomUUID(),type:'system',message:'Live connection established',at:new Date().toISOString()});});
+const port=Number(process.env.PORT)||3000;server.listen(port,'0.0.0.0',()=>console.log(`Codveda Pro listening on ${port}`));
