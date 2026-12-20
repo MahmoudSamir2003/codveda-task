@@ -1,6 +1,7 @@
+
 [build]
-  command = "npm run build && pwd && ls -la && find . -maxdepth 4 -type d -name dist"
-  publish = "dist"
+  command = "npm run build"
+  publish = "client/dist"
 
 [[redirects]]
   from = "/*"
