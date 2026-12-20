@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "build": "vite build",
     "start": "node server/index.js",
@@ -12,20 +15,17 @@
   "dependencies": {
     "@vitejs/plugin-react": "^4.3.4",
     "bcryptjs": "^2.4.3",
-    "better-sqlite3": "^11.7.0",
+    "better-sqlite3": "^13.2.0",
     "cookie-parser": "^1.4.7",
     "express": "^4.21.2",
     "graphql": "^16.10.0",
     "graphql-http": "^1.22.4",
     "jsonwebtoken": "^9.0.2",
-    "socket.io": "^4.8.1",
-    "vite": "^6.0.7",
+    "lucide-react": "^0.468.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "lucide-react": "^0.468.0",
-    "socket.io-client": "^4.8.1"
-  },
- "engines": {
-  "node": "26.x"
-}
+    "socket.io": "^4.8.1",
+    "socket.io-client": "^4.8.1",
+    "vite": "^6.0.7"
+  }
 }
